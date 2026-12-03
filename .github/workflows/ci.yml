@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Lint and tests (SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - name: Build the C++ kernel (pybind11)
+        run: pip install ./native
+      # Includes the golden regression, look-ahead contract and C++ parity tests.
+      - run: pytest --cov=qrp --cov-report=term-missing
+      - name: Same suite on the pure-Python fallback
+        run: QRP_NATIVE=0 pytest
+
+  integration:
+    name: Tests on PostgreSQL
+    needs: test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: qrp
+          POSTGRES_PASSWORD: qrp
+          POSTGRES_DB: qrp
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U qrp" --health-interval 5s
+          --health-timeout 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://qrp:qrp@localhost:5432/qrp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]" ./native
+      - run: pytest
+
+  image:
+    name: Build and scan image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --build-arg GIT_SHA=${{ github.sha }} -t qrp:${{ github.sha }} .
+      - name: Smoke test the image
+        run: docker run --rm qrp:${{ github.sha }} qrp doctor --require-native
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: qrp:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      # Release job (not in this sample): push to GHCR/ECR/ACR on a version tag,
+      # deploy to QA, run smoke + golden gates, promote the same image after approval.

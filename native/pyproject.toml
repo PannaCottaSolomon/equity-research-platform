@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=69", "pybind11>=2.12"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qrp-native"
+version = "0.1.0"
+description = "Optional C++ kernels for the QRP research platform (pybind11)"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]

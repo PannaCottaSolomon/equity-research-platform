@@ -1,0 +1,72 @@
+# Internal deployment: PostgreSQL + API + 2 workers + dashboard.
+#   docker compose up --build            -> dashboard on http://localhost:8501, API docs on :8000/docs
+#   docker compose up --scale worker=4   -> more parallel runs, no other change
+# Production adds MinIO/S3 for artefacts and a TLS reverse proxy (Caddy) in front.
+name: qrp
+
+x-app: &app
+  image: qrp:0.1.0
+  build:
+    context: .
+    args:
+      GIT_SHA: ${GIT_SHA:-local}
+  environment: &app-env
+    DATABASE_URL: postgresql+psycopg://qrp:${POSTGRES_PASSWORD:-qrp-local-only}@postgres:5432/qrp
+    ARTIFACT_ROOT: /data/artefacts
+    LOG_LEVEL: INFO
+  volumes:
+    - artefacts:/data/artefacts
+  depends_on:
+    postgres:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: qrp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-qrp-local-only}
+      POSTGRES_DB: qrp
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qrp -d qrp"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    command: ["qrp", "api", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  worker:
+    <<: *app
+    command: ["qrp", "worker"]
+    deploy:
+      replicas: 2
+
+  dashboard:
+    <<: *app
+    command: ["qrp", "dashboard", "--host", "0.0.0.0", "--port", "8501"]
+    environment:
+      <<: *app-env
+      API_URL: http://api:8000
+      DEFAULT_CONFIG: /app/configs/demo_synthetic.yaml
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  artefacts:

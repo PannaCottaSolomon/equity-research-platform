@@ -1,0 +1,42 @@
+# Offline demo: no vendor account or internet needed.
+# Synthetic US-equity-like prices -> the quants' legacy 12-1 momentum model ->
+# cross-sectional winsorisation -> default gate catalogue -> reports.
+project: momentum-demo
+description: Legacy 12-1 momentum on synthetic data, default gates.
+
+data:
+  source: synthetic
+  universe: []            # empty: the synthetic source generates SYN001..SYN060
+  start: 2018-01-01
+  end: 2024-12-31
+  params: {n_securities: 60, seed: 7}
+
+cleansing:
+  max_missing_ratio: 0.10
+  winsorise: {lower: 0.01, upper: 0.99}
+
+model:
+  name: legacy_momentum
+  params: {lookback: 252, skip: 21}
+
+analytics:
+  quantiles: 5
+
+# Analytical gates (steps i, j). Defaults for the quants to tune per project.
+gates:
+  - {id: coverage, metric: ingest.coverage_ratio, op: ">=", threshold: 0.95, severity: block,
+     description: Share of the universe with prices}
+  - {id: duplicate_keys, metric: ingest.duplicate_keys, op: "<=", threshold: 0, severity: block,
+     description: Repeated (security, date) rows from the source}
+  - {id: future_dated_rows, metric: ingest.future_dated_rows, op: "<=", threshold: 0, severity: block,
+     description: Rows dated after the run's as-of date}
+  - {id: missing_data, metric: cleanse.missing_share, op: "<=", threshold: 0.05, severity: warn,
+     description: Missing share of returns after cleansing}
+  - {id: winsorisation_impact, metric: cleanse.clipped_share, op: "<=", threshold: 0.05, severity: warn,
+     description: Share of observations clipped}
+  - {id: signal_coverage, metric: analytics.signal_coverage_min, op: ">=", threshold: 0.80, severity: block,
+     description: Worst-case share of the universe with a signal on a rebalance date}
+  - {id: ic_significance, metric: analytics.ic_tstat, op: ">=", threshold: 2.0, severity: warn,
+     description: t-statistic of the mean rank IC}
+  - {id: signal_stability, metric: analytics.rank_autocorr, op: ">=", threshold: 0.5, severity: warn,
+     description: Rank autocorrelation between rebalance dates}

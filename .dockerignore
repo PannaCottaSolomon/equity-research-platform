@@ -1,0 +1,71 @@
+# Build context = only what the image needs: pyproject, README, src, research,
+# native and configs. Everything else stays out so images are small and never
+# carry secrets, local data or run outputs.
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+credentials*.json
+service-account*.json
+secrets/
+*.lic
+
+# Version control, CI, editors, local tooling
+.git
+.gitignore
+.github
+.vscode
+.idea
+.claude
+*.swp
+.DS_Store
+Thumbs.db
+
+# Python environments and caches
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+*.egg-info
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.hypothesis
+.coverage
+htmlcov
+build
+dist
+
+# Native build outputs from a local machine (the image compiles its own)
+**/*.so
+**/*.pyd
+**/*.o
+**/*.obj
+native/build
+native/_skbuild
+
+# Local data, run outputs, logs
+.qrp
+data
+artefacts
+logs
+*.log
+*.db
+*.sqlite
+*.duckdb
+
+# Not needed at runtime
+tests
+docs
+scripts
+benchmarks
+docker-compose*.yml
+Dockerfile
+.dockerignore
+*.md
+!README.md

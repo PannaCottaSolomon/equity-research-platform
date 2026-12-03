@@ -1,0 +1,34 @@
+# Real data from Yahoo Finance (needs internet). Development and demo use only:
+# a hand-picked list of today's large caps has survivorship bias, so results from
+# this config are NOT research results. Client work uses FactSet/MSCI adapters.
+project: us-largecap-yahoo
+description: Legacy 12-1 momentum on 35 US large caps from Yahoo Finance.
+
+data:
+  source: yahoo
+  universe: [AAPL, MSFT, AMZN, GOOGL, META, NVDA, JPM, JNJ, V, PG, UNH, HD, MA, XOM, CVX,
+             PFE, KO, PEP, MRK, ABBV, CSCO, ORCL, INTC, WMT, BAC, DIS, MCD, T, VZ, ADBE,
+             CRM, NFLX, COST, TMO, ABT]
+  start: 2015-01-01
+  end: 2024-12-31
+
+cleansing:
+  max_missing_ratio: 0.10
+  winsorise: {lower: 0.01, upper: 0.99}
+
+model:
+  name: legacy_momentum
+  params: {lookback: 252, skip: 21}
+
+analytics:
+  quantiles: 5
+
+gates:
+  - {id: coverage, metric: ingest.coverage_ratio, op: ">=", threshold: 0.95, severity: block}
+  - {id: duplicate_keys, metric: ingest.duplicate_keys, op: "<=", threshold: 0, severity: block}
+  - {id: future_dated_rows, metric: ingest.future_dated_rows, op: "<=", threshold: 0, severity: block}
+  - {id: missing_data, metric: cleanse.missing_share, op: "<=", threshold: 0.05, severity: warn}
+  - {id: winsorisation_impact, metric: cleanse.clipped_share, op: "<=", threshold: 0.06, severity: warn}
+  - {id: signal_coverage, metric: analytics.signal_coverage_min, op: ">=", threshold: 0.80, severity: block}
+  - {id: ic_significance, metric: analytics.ic_tstat, op: ">=", threshold: 2.0, severity: warn}
+  - {id: signal_stability, metric: analytics.rank_autocorr, op: ">=", threshold: 0.5, severity: warn}
