@@ -1,137 +1,29 @@
-# ---------------------------------------------------------------------------
-# Secrets and credentials: never committed. Only the template is tracked.
-# ---------------------------------------------------------------------------
+# Secrets: only .env.example is tracked
 .env
 .env.*
 !.env.example
 *.pem
 *.key
-*.p12
-*.pfx
-*.crt
-*.jks
-*.keystore
-id_rsa*
-id_ed25519*
 credentials*.json
-service-account*.json
 secrets/
-*.secret
-.netrc
-.pypirc
-# Vendor terminals and SDK configs that can hold tokens (FactSet, MSCI, Bloomberg)
-factset*.txt
-fds_*.json
-*.lic
-k4.lic
-kc.lic
 
-# ---------------------------------------------------------------------------
-# Data and run outputs: large, licensed, or reproducible from a run
-# (vendor data must never reach a public repository)
-# ---------------------------------------------------------------------------
-.qrp/
+# Local data: database, snapshots, raw vendor files, reports (vendor data must never be committed)
 data/
-artefacts/
-artifacts/
-*.db
-*.sqlite
-*.sqlite3
-*.duckdb
-*.wal
-*.parquet
-*.feather
-*.arrow
-*.h5
-*.hdf5
-*.pkl
-*.pickle
-*.csv
-*.xlsx
-*.xls
-# ...except the small frozen golden dataset the regression test needs
-!tests/golden/*.parquet
-# Notebook checkpoints and executed copies
-.ipynb_checkpoints/
-*.nbconvert.ipynb
-# Generated reports
-reports/
-*.html
-!src/**/templates/*.html
-!src/**/templates/*.j2
 
-# ---------------------------------------------------------------------------
 # Python
-# ---------------------------------------------------------------------------
 .venv/
 venv/
-env/
 __pycache__/
 *.py[cod]
-*.egg-info/
-.eggs/
-build/
-dist/
-wheels/
-pip-wheel-metadata/
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.hypothesis/
-.coverage
-.coverage.*
-coverage.xml
-htmlcov/
-.tox/
-.nox/
 
-# ---------------------------------------------------------------------------
-# Native (C++) extension build outputs
-# ---------------------------------------------------------------------------
-*.so
-*.pyd
-*.dll
-*.dylib
-*.o
-*.obj
-*.a
-*.lib
-*.exp
-_skbuild/
-CMakeFiles/
-CMakeCache.txt
-cmake-build-*/
+# Frontend
+web/node_modules/
+web/dist/
 
-# ---------------------------------------------------------------------------
-# Java / JVM (if a JVM adapter is added later)
-# ---------------------------------------------------------------------------
-target/
-*.class
-*.jar
-!**/gradle/wrapper/gradle-wrapper.jar
-.gradle/
-
-# ---------------------------------------------------------------------------
-# Containers, infrastructure state, logs
-# ---------------------------------------------------------------------------
-docker-compose.override.yml
-*.tfstate
-*.tfstate.*
-.terraform/
-*.tfvars
-!*.tfvars.example
-logs/
-*.log
-
-# ---------------------------------------------------------------------------
-# Editors, OS and local tooling
-# ---------------------------------------------------------------------------
+# Editors, OS, logs
 .vscode/
 .idea/
-*.swp
-*.swo
-*~
+.claude/
 .DS_Store
 Thumbs.db
-desktop.ini
-.claude/
+*.log
