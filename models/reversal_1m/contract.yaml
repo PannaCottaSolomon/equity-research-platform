@@ -1,0 +1,16 @@
+model: reversal_1m
+version: 1.0.0
+mode: notebook
+entrypoint: models/reversal_1m/reversal_1m.ipynb
+author: quant
+description: One-month reversal. Last month's biggest losers are expected to rebound.
+universe: us_large_cap
+filters: {min_price: 5, min_adv_usd: 1000000}
+frequency: monthly
+lookback_days: 63
+features: [ret_1d@v1]
+horizon_days: 21
+parameters:
+  window: {type: int, default: 21, min: 5, max: 63}
+golden_output: tests/golden/reversal_1m/expected.parquet
+output: alpha_vector@v1

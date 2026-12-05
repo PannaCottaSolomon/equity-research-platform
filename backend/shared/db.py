@@ -1,91 +1,155 @@
-"""Database access. SQLite locally; the same tables live in PostgreSQL in production."""
+"""Relational store for small, transactional data: settings, the registry and gate results.
+
+Three schemas, each with exactly one writer (enforced by database roles in PostgreSQL):
+    settings    projects, versioned gate settings        written by the Research API
+    registry    runs, run state, model versions          written by the Orchestrator
+    validation  gate results                              written by the Validation service
+
+PostgreSQL when DATABASE_URL is set (Docker Compose, production). Otherwise SQLite, with one
+file per schema attached under the same names, so every query is written once.
+Large data (prices, features, signals) never goes here: it is Parquet in object storage.
+"""
 
 import json
 import math
 import sqlite3
+import sys
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
 
-from .settings import DB_PATH
+from .settings import DATA_DIR, DATABASE_URL, DB_ROLE, DB_ROLE_PASSWORD
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS projects (
-    id TEXT PRIMARY KEY, settings TEXT NOT NULL, updated_at REAL NOT NULL);
+SCHEMAS = ("settings", "registry", "validation")
+ROLES = {  # role -> schema it may write; every role can read every schema
+    "research_api": "settings",
+    "orchestrator": "registry",
+    "validation": "validation",
+    "reporting": None,
+    "reader": None,  # ingestion, features, model runner, portfolio: read-only if they ever look
+}
 
--- Market data, one row per instrument, date and source (step b).
-CREATE TABLE IF NOT EXISTS prices (
-    ticker TEXT NOT NULL, date TEXT NOT NULL, source TEXT NOT NULL,
-    open REAL, high REAL, low REAL, close REAL, adj_close REAL, volume REAL,
-    ingested_at REAL NOT NULL,
-    PRIMARY KEY (ticker, date, source));
+TABLES = [
+    """CREATE TABLE IF NOT EXISTS settings.projects (
+        id TEXT PRIMARY KEY, settings TEXT NOT NULL, updated_by TEXT, updated_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS settings.gate_settings (
+        project_id TEXT NOT NULL, version INTEGER NOT NULL, gates TEXT NOT NULL,
+        author TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, version))""",
+    """CREATE TABLE IF NOT EXISTS registry.runs (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+        state TEXT NOT NULL, requested_by TEXT, pinned TEXT NOT NULL, waiting TEXT NOT NULL,
+        results TEXT NOT NULL, metrics TEXT NOT NULL, manifest TEXT, error TEXT,
+        created_at TEXT NOT NULL, finished_at TEXT)""",
+    """CREATE TABLE IF NOT EXISTS registry.model_versions (
+        name TEXT NOT NULL, version TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+        contract TEXT NOT NULL, digest TEXT NOT NULL, author TEXT NOT NULL, checks TEXT,
+        source TEXT NOT NULL, approved_by TEXT, approval_reason TEXT, approved_at TEXT,
+        updated_at TEXT NOT NULL, PRIMARY KEY (name, version))""",
+    """CREATE TABLE IF NOT EXISTS validation.gate_results (
+        run_id TEXT NOT NULL, stage TEXT NOT NULL, gate_id TEXT NOT NULL, subject TEXT NOT NULL,
+        metric TEXT NOT NULL, value DOUBLE PRECISION, op TEXT NOT NULL,
+        threshold DOUBLE PRECISION NOT NULL, severity TEXT NOT NULL, outcome TEXT NOT NULL,
+        description TEXT, PRIMARY KEY (run_id, gate_id, subject))""",
+]
 
--- Immutable, content-addressed copies of the data a run used.
-CREATE TABLE IF NOT EXISTS snapshots (
-    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source TEXT NOT NULL, tickers TEXT NOT NULL,
-    start_date TEXT, end_date TEXT, rows INTEGER, key TEXT NOT NULL,
-    metrics TEXT, profile TEXT, created_at REAL NOT NULL);
 
-CREATE TABLE IF NOT EXISTS runs (
-    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL, step TEXT,
-    settings TEXT NOT NULL, snapshot_id TEXT,
-    metrics TEXT NOT NULL DEFAULT '{}', results TEXT NOT NULL DEFAULT '{}',
-    manifest TEXT, error TEXT, created_at REAL NOT NULL, finished_at REAL);
+# --- connections ---------------------------------------------------------------------------
+def _pg_url() -> str:
+    """Log in as this service's own role, so it can only write its own schema."""
+    if not DB_ROLE:
+        return DATABASE_URL
+    parts = urlsplit(DATABASE_URL)
+    host = parts.hostname + (f":{parts.port}" if parts.port else "")
+    return urlunsplit((parts.scheme, f"{DB_ROLE}:{DB_ROLE_PASSWORD}@{host}", parts.path, "", ""))
 
-CREATE TABLE IF NOT EXISTS gate_results (
-    run_id TEXT NOT NULL, gate_id TEXT NOT NULL, metric TEXT, value REAL, op TEXT,
-    threshold REAL, severity TEXT, outcome TEXT, description TEXT,
-    PRIMARY KEY (run_id, gate_id));
 
--- Broker tables (stand-ins for RabbitMQ queues and the Kafka event log).
-CREATE TABLE IF NOT EXISTS jobs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, payload TEXT NOT NULL,
-    status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
-    available_at REAL NOT NULL DEFAULT 0, lease_until REAL, worker TEXT,
-    result TEXT, error TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS ix_jobs_queue ON jobs (queue, status, id);
+class _Connection:
+    """The few methods services use, identical for PostgreSQL and SQLite. Queries use `?`."""
 
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, run_id TEXT,
-    payload TEXT NOT NULL, created_at REAL NOT NULL);
+    def __init__(self, raw, postgres: bool):
+        self.raw, self.postgres = raw, postgres
 
-CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
-"""
+    def execute(self, sql: str, params: tuple | list = ()):
+        return self.raw.execute(sql.replace("?", "%s") if self.postgres else sql, params)
+
+    def executemany(self, sql: str, rows: list):
+        if self.postgres:
+            with self.raw.cursor() as cur:
+                cur.executemany(sql.replace("?", "%s"), rows)
+        else:
+            self.raw.executemany(sql, rows)
+
+    def all(self, sql: str, params: tuple | list = ()) -> list[dict]:
+        return [dict(r) for r in self.execute(sql, params).fetchall()]
+
+    def one(self, sql: str, params: tuple | list = ()) -> dict | None:
+        row = self.execute(sql, params).fetchone()
+        return dict(row) if row else None
 
 
 @contextmanager
 def connect():
-    conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
+    """One transaction: committed when the block ends, rolled back on an error."""
+    if DATABASE_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        with psycopg.connect(_pg_url(), row_factory=dict_row) as raw:  # commits on exit
+            yield _Connection(raw, postgres=True)
+        return
+    folder = DATA_DIR / "db"
+    folder.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(folder / "main.sqlite", timeout=30)
+    raw.row_factory = sqlite3.Row
+    for schema in SCHEMAS:
+        raw.execute(f"ATTACH DATABASE ? AS {schema}", (str(folder / f"{schema}.sqlite"),))
+        raw.execute(f"PRAGMA {schema}.journal_mode=WAL")
+    raw.execute("PRAGMA busy_timeout=30000")
     try:
-        yield conn
+        yield _Connection(raw, postgres=False)
+        raw.commit()
+    except BaseException:
+        raw.rollback()
+        raise
     finally:
-        conn.close()
+        raw.close()
 
 
-@contextmanager
-def transaction():
-    """Write transaction that takes the lock up front, so concurrent workers never clash."""
-    with connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
+def migrate() -> None:
+    """Create schemas, tables and (PostgreSQL) the per-service roles. Safe to run again."""
+    if not DATABASE_URL:
+        with connect() as conn:
+            for ddl in TABLES:
+                conn.execute(ddl)
+        return
+    import psycopg
+
+    with psycopg.connect(DATABASE_URL, autocommit=True) as raw:  # administrator connection
+        for schema in SCHEMAS:
+            raw.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        for ddl in TABLES:
+            raw.execute(ddl)
+        for role, writes in ROLES.items():
+            exists = raw.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
+            if not exists:
+                raw.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{DB_ROLE_PASSWORD}'")
+            for schema in SCHEMAS:
+                raw.execute(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+                raw.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}")
+            if writes:
+                raw.execute(f"GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {writes} TO {role}")
 
 
-def init() -> None:
-    with connect() as conn:
-        conn.executescript(SCHEMA)
+# --- values --------------------------------------------------------------------------------
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def clean(obj):
-    """Make values JSON-safe: NaN/inf become null, numpy and dates become plain types."""
+    """Make values JSON-safe: NaN and infinity become null; numpy and dates become plain types."""
     if isinstance(obj, dict):
         return {str(k): clean(v) for k, v in obj.items()}
     if isinstance(obj, list | tuple):
@@ -108,12 +172,6 @@ def loads(text: str | None, default=None):
     return json.loads(text) if text else default
 
 
-def kv_get(key: str) -> str | None:
-    with connect() as conn:
-        row = conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else None
-
-
-def kv_set(key: str, value: str) -> None:
-    with connect() as conn:
-        conn.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", (key, value))
+if __name__ == "__main__" and sys.argv[1:] == ["migrate"]:
+    migrate()
+    print("database ready:", "postgresql" if DATABASE_URL else "sqlite")

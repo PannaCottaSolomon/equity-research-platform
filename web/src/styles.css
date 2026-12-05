@@ -24,7 +24,7 @@ header {
   position: sticky; top: 0; z-index: 1;
 }
 nav { display: flex; gap: 4px; }
-.live { margin-left: auto; color: var(--muted); font-size: 12px; max-width: 420px;
+.live { margin-left: auto; order: 3; color: var(--muted); font-size: 12px; max-width: 420px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .live::first-letter { color: var(--pass); }
 .page { max-width: 1200px; margin: 0 auto; padding: 16px 24px 48px; }
@@ -74,3 +74,25 @@ table.clickable tbody tr:hover, tr.selected { background: #eff6ff; }
 .steps li.done { border-color: var(--pass); color: var(--pass); }
 .steps li.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .steps li.failed { border-color: var(--fail); color: var(--fail); }
+
+.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+pre { background: var(--bg); padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; max-height: 420px; }
+label.check { flex-direction: row; align-items: center; gap: 6px; }
+label.inline { flex-direction: row; align-items: center; gap: 6px; }
+label.inline input { width: 80px; }
+label.user { flex-direction: row; align-items: center; gap: 8px; font-size: 12px; }
+.model-pick { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.badge.completed, .badge.approved { background: var(--pass); }
+.badge.candidate { background: var(--accent); }
+.badge.in_review { background: var(--warn); }
+.badge.retired { background: var(--muted); }
+.steps li.skipped { border-style: dashed; }
+.weights { display: flex; flex-wrap: wrap; gap: 6px; }
+.weights span { padding: 2px 8px; border-radius: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.weights .long { background: #ecfdf5; color: var(--pass); }
+.weights .short { background: #fef2f2; color: var(--fail); }
+td input, td select { width: 100%; min-width: 70px; }
+label.user { order: 4; }
+header nav { order: 2; flex-wrap: wrap; }
+label .row { flex-wrap: nowrap; gap: 8px; }
+label .row input { flex: 1; min-width: 0; }

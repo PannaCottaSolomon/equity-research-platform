@@ -1,0 +1,110 @@
+# The whole platform on one machine, with the production-like backends:
+# RabbitMQ (broker), PostgreSQL (settings, registry, gate results), MinIO (S3-compatible storage).
+#
+#   docker compose up --build        then open http://localhost:5173
+#
+# Each service is its own container, as on EKS. They share one image (infra/Dockerfile).
+
+x-backend: &backend
+  build: { context: ., dockerfile: infra/Dockerfile }
+  image: alphanorm-backend
+  restart: unless-stopped
+  environment: &env
+    AMQP_URL: amqp://alphanorm:alphanorm@rabbitmq:5672/
+    DATABASE_URL: postgresql://alphanorm:alphanorm@postgres:5432/alphanorm
+    DB_ROLE_PASSWORD: local-only
+    S3_ENDPOINT: http://minio:9000
+    S3_BUCKET: alphanorm
+    S3_ACCESS_KEY: alphanorm
+    S3_SECRET_KEY: alphanorm-secret
+    DATA_DIR: /tmp/data
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    rabbitmq: { condition: service_healthy }
+    minio: { condition: service_healthy }
+
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    environment: { RABBITMQ_DEFAULT_USER: alphanorm, RABBITMQ_DEFAULT_PASS: alphanorm }
+    ports: ["5672:5672", "15672:15672"]   # 15672: management UI (queues, retries, dead letters)
+    healthcheck: { test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"], interval: 5s, retries: 20 }
+
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: alphanorm, POSTGRES_PASSWORD: alphanorm, POSTGRES_DB: alphanorm }
+    ports: ["5432:5432"]
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "alphanorm"], interval: 5s, retries: 20 }
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address :9001
+    environment: { MINIO_ROOT_USER: alphanorm, MINIO_ROOT_PASSWORD: alphanorm-secret }
+    ports: ["9000:9000", "9001:9001"]     # 9001: console to browse raw/, hdb/, features/, runs/, reports/
+    volumes: [minio:/data]
+    healthcheck: { test: ["CMD", "mc", "ready", "local"], interval: 5s, retries: 20 }
+
+  migrate:                          # schemas, tables and one database role per service
+    image: alphanorm-backend
+    build: { context: ., dockerfile: infra/Dockerfile }
+    command: python -m shared.db migrate
+    environment: *env
+    depends_on: { postgres: { condition: service_healthy } }
+
+  research-api:
+    <<: *backend
+    command: uvicorn services.research_api.main:app --host 0.0.0.0 --port 8000
+    environment: { <<: *env, DB_ROLE: research_api }
+    ports: ["8000:8000"]
+    volumes: ["./models:/app/models", "./tests/golden:/app/tests/golden"]  # the wizard writes here
+
+  orchestrator:
+    <<: *backend
+    command: python -m services.orchestrator.main
+    environment: { <<: *env, DB_ROLE: orchestrator }
+    volumes: ["./models:/app/models:ro"]
+
+  ingestion:
+    <<: *backend
+    command: python -m services.ingestion.main
+    environment: { <<: *env, DB_ROLE: reader }
+
+  features:
+    <<: *backend
+    command: python -m services.features.main
+    environment: { <<: *env, DB_ROLE: reader }
+
+  model-runner:
+    <<: *backend
+    command: python -m services.model_runner.main
+    environment: { <<: *env, DB_ROLE: reader }
+    volumes: ["./models:/app/models:ro", "./tests/golden:/app/tests/golden:ro"]
+
+  portfolio:
+    <<: *backend
+    command: python -m services.portfolio.main
+    environment: { <<: *env, DB_ROLE: reader }
+
+  validation:
+    <<: *backend
+    command: python -m services.validation.main
+    environment: { <<: *env, DB_ROLE: validation }
+
+  reporting:
+    <<: *backend
+    command: python -m services.reporting.main
+    environment: { <<: *env, DB_ROLE: reporting }
+
+  web:
+    image: node:20-alpine
+    working_dir: /web
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
+    environment: { API_TARGET: "http://research-api:8000" }
+    ports: ["5173:5173"]
+    volumes: ["./web:/web", "/web/node_modules"]
+    depends_on: [research-api]
+
+volumes:
+  postgres:
+  minio:

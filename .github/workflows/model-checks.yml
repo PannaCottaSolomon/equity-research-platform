@@ -1,0 +1,27 @@
+# The three checks every new model version must pass, on each pull request that touches a
+# model: contract, leakage audit and parity audit, all on the frozen golden inputs.
+# Production also builds the model's image, scans it and pushes it to ECR after the merge.
+name: model-checks
+
+on:
+  pull_request:
+    paths: ["models/**", "tests/golden/**", "backend/runner/**"]
+
+jobs:
+  check-models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: backend/requirements.txt }
+      - run: pip install -r backend/requirements.txt
+      - name: Find the models this pull request changed
+        id: changed
+        run: |
+          git fetch --depth=1 origin "${{ github.base_ref }}"
+          models=$(git diff --name-only "origin/${{ github.base_ref }}" -- models | cut -d/ -f2 | sort -u | sed 's|^|../models/|' | xargs)
+          echo "models=${models:-$(ls -d ../models/*/ 2>/dev/null | xargs)}" >> "$GITHUB_OUTPUT"
+        working-directory: backend
+      - name: Contract, leakage and parity checks
+        run: python -m runner.check_model ${{ steps.changed.outputs.models }}
+        working-directory: backend

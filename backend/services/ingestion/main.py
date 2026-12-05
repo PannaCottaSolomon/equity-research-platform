@@ -1,95 +1,115 @@
-"""Ingestion service (workflow steps a, b): get market data in, checked and versioned.
+"""Ingestion service: fetch vendor data, check it, and append it to the HDB.
 
-Job payload: {project_id, source, tickers, start}
-Steps: work out what is missing -> fetch -> keep the raw file -> check -> store ->
-fingerprint a snapshot -> announce `data.ingested`.
+Queue: ingestion.jobs. Step `ingest`, payload {source, universe, tickers, start}.
+
+Core pipeline, the same for every vendor (adapters.py hides the differences):
+    1. fetch       new days only (plus a 7-day overlap to catch restatements); whole history
+                   for tickers the HDB has not seen before. The raw response is kept in raw/.
+    2. normalise   types, sorting, completed trading days only (never today's partial bar)
+    3. check       reject impossible rows (non-positive prices, high below low, duplicates)
+    4. map IDs     ticker -> permanent security_id (SEC000001 ...)
+    5. known_at    new bars: trading date 21:00 UTC; restated bars: the time they arrived
+    6. append      a new Parquet file under hdb/<source>/prices/; nothing is overwritten
+    7. snapshot    a manifest listing every file and the known_at cutoff; runs pin its id
 """
 
-import hashlib
-import time
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
-from services.ingestion.sources import COLUMNS, SOURCES
-from shared import broker, db, storage, worker
+from shared import hdb, storage, worker
 
-PRICE_FIELDS = ["open", "high", "low", "close", "adj_close", "volume"]
+from . import adapters
 
-
-def _fetch_from(conn, source: str, tickers: list[str], start: date) -> date:
-    """Incremental load: resume after the oldest 'last stored date' across the universe."""
-    marks = ",".join("?" * len(tickers))
-    rows = conn.execute(
-        f"SELECT ticker, MAX(date) AS last FROM prices WHERE source = ? AND ticker IN ({marks})"
-        " GROUP BY ticker", (source, *tickers)).fetchall()
-    last = {r["ticker"]: r["last"] for r in rows}
-    if len(last) < len(tickers):
-        return start
-    return date.fromisoformat(min(last.values())) + timedelta(days=1)
+OVERLAP_DAYS = 7
 
 
-def handle(p: dict) -> dict:
-    source, tickers = p["source"], sorted(p["tickers"])
-    start, today = date.fromisoformat(p["start"]), date.today()
-    with db.connect() as conn:
-        fetch_from = _fetch_from(conn, source, tickers, start)
+def _today_new_york() -> date:
+    return datetime.now(ZoneInfo("America/New_York")).date()
 
-    raw = pd.DataFrame(columns=COLUMNS)
-    if fetch_from <= today:
-        raw = SOURCES[source](tickers, fetch_from, today)
-        # Keep exactly what the vendor sent, for audit and replay.
-        storage.put_text(f"raw/{source}/{today}/{p['project_id']}-{datetime.now():%H%M%S}.csv",
-                         raw.to_csv(index=False))
 
-    # Checks at the door: duplicates, future dates, impossible prices.
-    duplicate_rows = int(raw.duplicated(["ticker", "date"]).sum())
-    raw = raw.drop_duplicates(["ticker", "date"], keep="last")
-    future_rows = int((pd.to_datetime(raw["date"]) > pd.Timestamp(today)).sum())
-    bad = (raw[["open", "high", "low", "close", "adj_close"]] <= 0).any(axis=1)
-    rejected_rows = int(bad.sum())
-    raw = raw[~bad & (pd.to_datetime(raw["date"]) <= pd.Timestamp(today))]
+def normalise(raw: pd.DataFrame) -> pd.DataFrame:
+    df = raw.copy()
+    df["ticker"] = df["ticker"].astype(str).str.upper().str.strip()
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+    for col in ("open", "high", "low", "close", "volume", "dividend"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["dividend"] = df["dividend"].fillna(0.0)
+    df = df[df["date"] < pd.Timestamp(_today_new_york())]  # completed days only
+    return df.dropna(subset=["close"]).sort_values(["ticker", "date"]).reset_index(drop=True)
 
-    now = time.time()
-    rows = [(r.ticker, pd.Timestamp(r.date).date().isoformat(), source,
-             *[None if pd.isna(getattr(r, f)) else float(getattr(r, f)) for f in PRICE_FIELDS], now)
-            for r in raw.itertuples(index=False)]
-    with db.transaction() as conn:  # idempotent: re-running a pull changes nothing
-        conn.executemany(
-            "INSERT OR REPLACE INTO prices (ticker, date, source, open, high, low, close,"
-            " adj_close, volume, ingested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
 
-    marks = ",".join("?" * len(tickers))
-    with db.connect() as conn:
-        stored = pd.read_sql_query(
-            f"SELECT ticker, date, {', '.join(PRICE_FIELDS)} FROM prices"
-            f" WHERE source = ? AND ticker IN ({marks}) AND date >= ? ORDER BY ticker, date",
-            conn, params=(source, *tickers, start.isoformat()))
-    if stored.empty:
-        raise RuntimeError(f"No data stored for {tickers} from {source}")
+def check(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    duplicated = df.duplicated(["ticker", "date"], keep="last")
+    bad_price = (df["close"] <= 0) | (df["high"] < df["low"]) | (df["volume"] < 0)
+    keep = ~duplicated & ~bad_price
+    return df[keep].reset_index(drop=True), {"duplicate_rows": int(duplicated.sum()),
+                                             "rejected_rows": int(bad_price.sum())}
 
-    # Snapshot ID = fingerprint of the contents: same data, same ID.
-    snapshot_id = hashlib.sha256(stored.to_csv(index=False).encode()).hexdigest()[:12]
-    key = f"snapshots/{source}/{snapshot_id}.parquet"
-    if not storage.exists(key):
-        storage.put_parquet(key, stored.assign(date=pd.to_datetime(stored["date"])))
-    loaded = stored["ticker"].nunique()
-    metrics = {"rows": len(stored), "new_rows": len(rows), "tickers_requested": len(tickers),
-               "tickers_loaded": loaded, "coverage_ratio": loaded / len(tickers),
-               "duplicate_rows": duplicate_rows, "future_rows": future_rows,
-               "rejected_rows": rejected_rows}
-    with db.connect() as conn:
-        conn.execute(
-            "INSERT INTO snapshots (id, project_id, source, tickers, start_date, end_date, rows,"
-            " key, metrics, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(id) DO UPDATE SET metrics = excluded.metrics,"
-            " created_at = excluded.created_at",
-            (snapshot_id, p["project_id"], source, db.dumps(tickers), stored["date"].min(),
-             stored["date"].max(), len(stored), key, db.dumps(metrics), now))
-    broker.publish_event("data.ingested", {"project_id": p["project_id"], "snapshot_id": snapshot_id,
-                                           "metrics": metrics})
-    return {"snapshot_id": snapshot_id, "key": key, "metrics": metrics}
+
+def stamp_known_at(df: pd.DataFrame, existing: pd.DataFrame, received: pd.Timestamp) -> tuple[pd.DataFrame, int]:
+    """New bars get their natural known_at; bars that differ from what the HDB already holds
+    are restatements and get the time they arrived. Unchanged bars are dropped."""
+    df = df.assign(known_at=df["date"] + pd.Timedelta(hours=21))
+    if existing.empty:
+        return df, 0
+    old = existing.set_index(["security_id", "date"])[["close", "dividend"]]
+    merged = df.join(old, on=["security_id", "date"], rsuffix="_old")
+    seen = merged["close_old"].notna()
+    changed = seen & (~np.isclose(merged["close"], merged["close_old"], rtol=1e-9, atol=0)
+                      | ~np.isclose(merged["dividend"], merged["dividend_old"].fillna(0), atol=1e-12))
+    merged.loc[changed, "known_at"] = received
+    out = merged[~seen | changed].drop(columns=["close_old", "dividend_old"])
+    return out, int(changed.sum())
+
+
+def ingest(payload: dict) -> dict:
+    source, universe = payload["source"], payload["universe"]
+    tickers = sorted({t.upper().strip() for t in payload["tickers"]})
+    start = date.fromisoformat(payload["start"])
+    end = _today_new_york() - timedelta(days=1)
+    received = pd.Timestamp.now("UTC").tz_localize(None)
+
+    files = hdb.price_files(source)
+    current = hdb.read_prices(files, tickers=tickers) if files else pd.DataFrame(columns=hdb.PRICE_COLUMNS)
+    known = set(current["ticker"]) if len(current) else set()
+    last = current["date"].max().date() if len(current) else None
+
+    batches = []
+    new_tickers = [t for t in tickers if t not in known]
+    if new_tickers:
+        batches.append(adapters.fetch(source, new_tickers, start, end))
+    old_tickers = [t for t in tickers if t in known]
+    if old_tickers and last:
+        batches.append(adapters.fetch(source, old_tickers, last - timedelta(days=OVERLAP_DAYS), end))
+    raw = pd.concat(batches, ignore_index=True) if batches else pd.DataFrame(columns=adapters.COLUMNS)
+    if len(raw):
+        storage.put_parquet(f"raw/{source}/{received:%Y-%m-%d}/{received:%H%M%S}.parquet", raw)
+
+    clean, quality = check(normalise(raw))
+    clean = hdb.map_ids(source, clean) if len(clean) else clean.assign(security_id=pd.Series(dtype=str))
+    rows, restated = stamp_known_at(clean, current, received) if len(clean) else (clean, 0)
+    key = hdb.append_prices(source, rows, received)
+    if len(clean):
+        hdb.update_universe(source, universe, clean)
+
+    latest = hdb.latest_snapshot(source)
+    if key is None and latest and set(tickers) <= set(latest.get("tickers", [])):
+        return {"snapshot_id": latest["id"], "reused": True, **{k: latest.get(k) for k in
+                ("rows", "start_date", "end_date")}, "new_rows": 0, "restated_rows": 0, **quality}
+
+    all_files = hdb.price_files(source)
+    prices = hdb.read_prices(all_files)
+    stats = {"rows": int(len(prices)), "securities": int(prices["security_id"].nunique()),
+             "tickers": sorted(prices["ticker"].unique()),
+             "start_date": str(prices["date"].min().date()), "end_date": str(prices["date"].max().date()),
+             "new_rows": int(len(rows)) - restated, "restated_rows": restated, **quality}
+    manifest = hdb.write_snapshot(source, universe, all_files, stats)
+    return {"snapshot_id": manifest["id"], "reused": False,
+            **{k: v for k, v in stats.items() if k != "tickers"}}
 
 
 if __name__ == "__main__":
-    worker.run("ingestion", "ingestion", handle)
+    worker.run("ingestion", "ingestion.jobs", {"ingest": ingest})

@@ -1,0 +1,17 @@
+model: momentum_12_1
+version: 1.0.0
+mode: function
+entrypoint: models/momentum_12_1/model.py:Momentum121
+author: quant
+description: 12-1 momentum. Past winners (12 months, skipping the last month) keep winning.
+universe: us_large_cap
+filters: {min_price: 5, min_adv_usd: 1000000}
+frequency: monthly
+lookback_days: 400
+features: [ret_1d@v1]
+horizon_days: 21
+parameters:
+  lookback_months: {type: int, default: 12, min: 6, max: 18}
+  skip_months: {type: int, default: 1, min: 0, max: 2}
+golden_output: tests/golden/momentum_12_1/expected.parquet
+output: alpha_vector@v1
