@@ -9,7 +9,7 @@ The demo project researches **12-1 momentum on the 11 SPDR US sector ETFs** (one
 class) with daily Yahoo Finance data since 2016. A factor ranks instruments against each
 other, so it needs several; a single instrument such as SPY cannot be ranked.
 
-![alt text](<Equity Research Platform AWS solution architecture (production).png>)
+![alt text](<Solution Architecture - AWS (Eraser).png>)
 
 ## Run it
 
