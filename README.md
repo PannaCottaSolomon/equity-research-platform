@@ -15,7 +15,7 @@ The demo project researches two factors on 20 US large-cap stocks:
 ![Solution architecture](<docs/Solution Architecture - AWS (Eraser).png>)
 
 For a step-by-step explanation of every flow (what each button does, which services and
-infrastructure it involves, and what each term means), see the **[user guide](USER_GUIDE.md)**.
+infrastructure it involves, and what each term means), see the **[user guide](docs/USER_GUIDE.md)**.
 
 ## Contents
 
